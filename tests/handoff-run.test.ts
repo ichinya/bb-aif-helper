@@ -90,7 +90,7 @@ for (const branch of ['main', null]) test(`shared workspace waits across restart
   t.after(() => rm(root, { force: true, recursive: true }));
   const checkout = join(root, 'checkout');
   await mkdir(checkout);
-  await symlink(checkout, join(root, 'alias'));
+  await symlink(checkout, join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
   const artifact = '.ai-factory/PLAN.md';
   const workspace = await handoffWorkspace({ root: checkout, artifact });
   assert.deepEqual(await handoffWorkspace({ root: join(root, 'alias'), artifact }), workspace);
@@ -252,4 +252,146 @@ for (const refused of [true, false]) test(refused
   assert.match(reason!, refused ? /отклонил запуск/ : /не подтверждён/);
   assert.equal(runtime.attempts(run.id)[0].state, refused ? 'cancelled' : 'uncertain');
   assert.equal(spawns, 1);
+});
+
+test('Handoff worker threads never recurse into spawn-checker or spawn-worker and watchdog flags stalled active workers', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 60_000);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+  const workerEffect = { ...effect, role: 'verify' as const, taskId: null, selection: { providerId: 'claude-code', model: 'sonnet', reasoningLevel: 'high', serviceTier: 'fast' } };
+  store.transition({ runId: run.id, eventId: 'verify-start', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'verify' }, {}, workerEffect);
+  const attempt = runtime.attempts(run.id)[0];
+  const child = makeThreadResponse({ id: 'handoff-verify-child', providerId: 'claude-code', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'active', updatedAt: Date.now() - 120_000 });
+  const msg = (store.db.prepare('SELECT message FROM handoff_attempts WHERE id=?').get(attempt.id) as { message: string }).message;
+  h.harness.sdk.stub('threads.spawn', () => child);
+  h.harness.sdk.stub('threads.get', () => child);
+  h.harness.sdk.stub('environments.get', () => ({ id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready', lifecycle: { phase: 'active' } }));
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-1', input: [{ type: 'text', text: msg }], execution: { model: 'sonnet', reasoningLevel: 'high' } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'turn-1' }, data: { clientRequestId: 'req-1', providerThreadId: 'sess-1' } },
+  ]);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  await runtime.sweep(); // dispatch
+  await runtime.sweep(); // reconcile -> detects stall > 60s
+  assert.match(runtime.attempts(run.id)[0].reason ?? '', /не проявляет активности/);
+
+  const checker = await h.harness.behavior.runCli(['spawn-checker', '--thread', 'handoff-verify-child', '--role', 'verify', '--brief', '/tmp/b.md', '--json']);
+  assert.equal(checker.exitCode, 0);
+  assert.equal(JSON.parse(checker.stdout!).delegated, false);
+
+  const worker = await h.harness.behavior.runCli(['spawn-worker', '--thread', 'handoff-verify-child', '--target', 'plan.md', '--task', '1', '--brief', '/tmp/b.md']);
+  assert.equal(worker.exitCode, 1);
+  assert.match(worker.stderr ?? '', /Handoff/);
+});
+
+test('read-only Handoff roles omit /plan mention on providers without builtin plan mode (e.g. pi) and still reconcile', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb);
+  const run = store.start(origin);
+  store.transition({ runId: run.id, eventId: 'review-pi', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'review' }, { phase: 'review' }, {
+    role: 'review', taskId: null, round: 1,
+    selection: { providerId: 'pi', model: 'openai-codex/gpt-6.2-astra', reasoningLevel: 'high' },
+    message: '/aif-review check changes',
+  });
+  const spawned: any[] = [];
+  const child = makeThreadResponse({ id: 'review-pi-child', providerId: 'pi', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' });
+  h.harness.sdk.stub('providers.list', () => [{ id: 'pi', available: true, composerActions: [{ kind: 'skills', trigger: '/' }] }]);
+  h.harness.sdk.stub('threads.spawn', (input: any) => { spawned.push(input); return child; });
+  h.harness.sdk.stub('threads.get', () => child);
+  h.harness.sdk.stub('threads.queuedMessages.list', () => []);
+  h.harness.sdk.stub('threads.events.list', () => [
+    { seq: 1, type: 'client/turn/requested', scope: { kind: 'thread' }, data: { requestId: 'req-pi', input: [{ type: 'text', text: spawned[0].prompt }], execution: { model: 'openai-codex/gpt-6.2-astra', reasoningLevel: 'high' } } },
+    { seq: 2, type: 'turn/input/accepted', scope: { kind: 'turn', turnId: 'turn-pi' }, data: { clientRequestId: 'req-pi', providerThreadId: 'sess-pi' } },
+    { seq: 3, type: 'item/completed', scope: { kind: 'turn', turnId: 'turn-pi' }, data: { item: { type: 'agentMessage', text: 'review ok' } } },
+    { seq: 4, type: 'turn/completed', scope: { kind: 'turn', turnId: 'turn-pi' }, data: { status: 'completed' } },
+  ]);
+  await runtime.sweep();
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].input, undefined, 'must not pass /plan mention when provider lacks plan action');
+  assert.match(spawned[0].prompt, /^\/aif-review check changes/);
+  await runtime.sweep();
+  assert.equal(runtime.attempts(run.id)[0].state, 'completed');
+});
+
+test('Stop cancels an uncreated uncertain attempt after the grace timeout instead of deadlocking forever', async t => {
+  const h = setup();
+  t.after(() => h.harness.lifecycle.dispose());
+  await plugin(h.bb);
+  const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+  const runtime = new HandoffRuntime(store, h.bb, 15 * 60_000, 1);
+  const run = store.start(origin);
+  store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+  store.transition({ runId: run.id, eventId: 'ambig', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'brief' }, {}, effect);
+  h.harness.sdk.stub('threads.spawn', () => {
+    throw Object.assign(new Error('HTTP 500: transient'), { name: 'BbHttpError', status: 500, code: 'internal' });
+  });
+  h.harness.sdk.stub('threads.childSummary', () => ({ nonDeletedChildCount: 0 }));
+  await runtime.sweep(); // transitions to uncertain
+  assert.equal(runtime.attempts(run.id)[0].state, 'uncertain');
+  await runtime.stop(run.id); // first check starts grace timer
+  await new Promise(r => setTimeout(r, 15));
+  await runtime.sweep(); // grace elapsed with 0 created child threads -> cancels cleanly
+  assert.equal(store.get(run.id).phase, 'stopped');
+  assert.equal(runtime.attempts(run.id)[0].state, 'cancelled');
+});
+
+test('HTTP 400 non-worktree spawn refusal pauses the Run for owner recovery and Resume retries dispatch cleanly', async t => {
+  for (const withCopy of [false, true]) {
+    const h = setup();
+    t.after(() => h.harness.lifecycle.dispose());
+    await plugin(h.bb);
+    const store = new HandoffStore(h.bb.storage.database(), h.bb.log);
+    const runtime = new HandoffRuntime(store, h.bb);
+    const run = store.start(origin);
+    store.db.prepare("INSERT INTO handoff_tasks VALUES (?,?,'{}')").run(run.id, effect.taskId);
+    const spec = withCopy
+      ? { ...effect, copy: { basePath: '/proj', name: 'copy-1', ref: 'deadbeef' } }
+      : effect;
+    store.transition({ runId: run.id, eventId: 'refuse-pause', phase: run.phase, revision: run.revision, decision: 'dispatch', basis: 'brief' }, {}, spec);
+    let spawns = 0;
+    let shouldFail = true;
+    const child = makeThreadResponse({ id: 'retry-child', providerId: 'codex', projectId: origin.projectId, parentThreadId: origin.threadId, environmentId: origin.environmentId, status: 'idle' });
+    h.harness.sdk.stub('threads.spawn', () => {
+      spawns++;
+      if (shouldFail) {
+        throw Object.assign(new Error('HTTP 400: Invalid model requested'), { name: 'BbHttpError', status: 400, code: 'invalid_request' });
+      }
+      return child;
+    });
+    h.harness.sdk.stub('environments.get', () => ({
+      id: origin.environmentId, hostId: origin.hostId, projectId: origin.projectId, path: '/proj', status: 'ready',
+      environmentProviderId: 'aif-chat-worktree',
+      environmentProviderSelection: { inputs: { basePath: '/proj', name: 'copy-1', ref: 'deadbeef' } },
+      lifecycle: { phase: 'active' },
+    }));
+    await runtime.sweep();
+    const paused = store.get(run.id);
+    const recovery = store.recovery(paused);
+    assert.ok(recovery, `non-worktree HTTP 400 (withCopy=${withCopy}) must pause Run with recovery`);
+    assert.match(recovery.reason, /Invalid model requested/);
+    assert.equal(runtime.attempts(run.id)[0].state, 'reserved');
+    assert.equal(
+      store.db.prepare("SELECT 1 FROM handoff_versions WHERE runId=? AND kind='execution' AND version='sequential'").get(run.id),
+      undefined,
+      'non-worktree HTTP 400 must not downgrade to sequential',
+    );
+    // Repeated sweep while paused does not re-dispatch.
+    await runtime.sweep();
+    assert.equal(spawns, 1);
+
+    // Owner resolves the issue and clicks Resume -> reserved attempt reason clears and next sweep dispatches cleanly.
+    shouldFail = false;
+    store.resume(paused, 'Исправил модель');
+    assert.equal(store.recovery(store.get(run.id)), null);
+    await runtime.sweep();
+    assert.equal(spawns, 2);
+    assert.equal(runtime.attempts(run.id)[0].state, 'sent');
+  }
 });

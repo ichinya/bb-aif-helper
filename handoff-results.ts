@@ -4,7 +4,7 @@ import { type Group, type GroupContext, type Task,prepareGroup,reserveGroup,waiv
 import type { HandoffStore } from './handoff-store.ts';
 import type { HandoffRun } from './model.ts';
 import type { Manifest } from './handoff-plan-model.ts';
-import { matchesCheckCommand } from './handoff-commands.ts';
+import { matchCommandEvidence, sameWorkspaceDir } from './handoff-commands.ts';
 import { taskCheckCommands } from './handoff-plan.ts';
 import {gateFacts,verifyCriteria,verifyOutcome,type GateAttempt} from './handoff-gates.ts';
 import {reviewVerdict,type ReviewPacket,type SavedReview} from './handoff-review.ts';
@@ -43,22 +43,24 @@ export class HandoffResults {
   private event(run:HandoffRun,decision:string,basis:string){
     return {runId:run.id,phase:run.phase,revision:run.revision,eventId:decision+'-'+run.revision,decision,basis};
   }
-  private async evidence(a:Attempt,root:string,commands:string[]){
-    const evidence=new Map<string,Evidence>();
+  private async evidence(a:Attempt,root:string,commands:string[]):Promise<Evidence[]>{
+    const recorded:{seq:number;command:string;exit:number}[]=[];
     let cursor=0;
     for(;;){
       const rows=await this.bb.sdk.threads.events.list({threadId:a.threadId,afterSeq:String(cursor),order:'asc',types:['item/completed'],limit:'100'});
       for(const row of rows){
         if(row.type!=='item/completed'||row.scope.kind!=='turn'||row.scope.turnId!==a.turnId)continue;
         const item=row.data.item;
-        if(item.type!=='commandExecution'||item.cwd!==root||typeof item.exitCode!=='number'||item.approvalStatus||!['completed','failed'].includes(item.status))continue;
-        const command=commands.find(c=>matchesCheckCommand(item.command,c));
-        if(command)evidence.set(command,{seq:row.seq,command,cwd:root,exitCode:item.exitCode,outputRef:a.threadId+'#msg='+row.seq,report:null});
+        if(item.type!=='commandExecution'||(item.cwd&&!sameWorkspaceDir(item.cwd,root))||typeof item.exitCode!=='number'||item.approvalStatus||!['completed','failed'].includes(item.status))continue;
+        recorded.push({seq:row.seq,command:item.command,exit:item.exitCode});
       }
       if(rows.length<100)break;
       const last=rows.at(-1)!.seq;if(last<=cursor)throw new Error('Некорректная страница команд BB.');cursor=last;
     }
-    return commands.flatMap(c=>evidence.has(c)?[evidence.get(c)!]:[]);
+    return commands.flatMap(command=>{
+      const hit=matchCommandEvidence(recorded,command,root);
+      return hit?[{seq:hit.seq,command,cwd:root,exitCode:hit.exit,outputRef:a.threadId+'#msg='+hit.seq,report:null}]:[];
+    });
   }
   private coordinatorTask(run:HandoffRun) {
     if(run.phase!=='implementing'||run.stopping||this.artifact(run,'execution','rework'))return;

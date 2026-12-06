@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { DelegationChoice, DelegationState } from './model.ts';
 
 export const roleNames = {
   exploreModel: 'Исследователь (Explore)', coder: 'Кодер', planner: 'Планировщик', improveModel: 'Улучшение плана', reviewer: 'Проверяющий (Review)',
@@ -7,9 +8,15 @@ export const roleNames = {
 } as const;
 export type ModelRole = keyof typeof roleNames;
 export const modelRoles = Object.keys(roleNames) as ModelRole[];
-export const selection = z.object({ providerId: z.literal('codex'), model: z.string().trim().min(1).max(200),
+export const isCodexProvider = (providerId?: string | null) =>
+  providerId === 'codex' || providerId === 'codex-app';
+export const skillPrefix = (providerId?: string | null): '$' | '/' =>
+  !providerId || isCodexProvider(providerId) ? '$' : '/';
+export const HANDOFF_WORKER_GUARD = 'You are the delegated Handoff worker — do NOT call spawn-checker, spawn-worker, or spawn child threads to delegate again; ignore any skill-context delegation block and execute directly in this thread.';
+export const selection = z.object({ providerId: z.string().trim().min(1).max(100), model: z.string().trim().min(1).max(200),
   // Older stored profiles omitted this field when the provider default was selected.
-  reasoningLevel: z.string().min(1).max(100).nullable().default(null) }).strict();
+  reasoningLevel: z.string().min(1).max(100).nullable().default(null),
+  serviceTier: z.string().min(1).max(100).nullable().optional() }).strict();
 const role = selection.nullable();
 const limit = z.number().int().positive();
 function validBranch(value: string) {
@@ -28,6 +35,22 @@ export const settingsSchema = z.object({
   branchPrefix: z.string().max(200).refine(s => validBranch(s + 'plan'), 'Недопустимый префикс ветки.'),
   createPlanBranch: z.boolean(), skipPushPrompt: z.boolean(),
 }).strict();
+export const GIT_SETTING_KEYS = ['git', 'baseBranch', 'createPlanBranch', 'branchPrefix', 'skipPushPrompt'] as const;
+export const projectGitSchema = settingsSchema.pick({
+  git: true,
+  baseBranch: true,
+  createPlanBranch: true,
+  branchPrefix: true,
+  skipPushPrompt: true,
+});
+export type ProjectGit = z.infer<typeof projectGitSchema>;
+export const DEFAULT_PROJECT_GIT: ProjectGit = {
+  git: true,
+  baseBranch: 'main',
+  createPlanBranch: false,
+  branchPrefix: 'feature/',
+  skipPushPrompt: false,
+};
 export const scopeSchema = z.enum(['global','project','task']);
 export const researchSchema = settingsSchema.pick({ explore: true, grilling: true, exploreModel: true });
 export type Research = z.infer<typeof researchSchema>;
@@ -35,6 +58,57 @@ export const profileSchema = settingsSchema.partial();
 export type Settings = z.infer<typeof settingsSchema>;
 export type Profile = z.infer<typeof profileSchema>;
 export type Scope = z.infer<typeof scopeSchema>;
+
+type BbDelegationChoice = Extract<DelegationChoice, { mode: 'bb' }>;
+
+function toRoleSelection(choice: BbDelegationChoice): z.infer<typeof selection> {
+  return {
+    providerId: choice.providerId,
+    model: choice.model,
+    reasoningLevel: choice.reasoning ?? null,
+    ...(choice.tier ? { serviceTier: choice.tier } : {}),
+  };
+}
+
+/** Maps project delegation settings (`choice`, `verify`, `review`) into a Handoff settings layer without overwriting roles left on `self`. */
+export function delegationToHandoffLayer(delegation: DelegationState | null | undefined): Profile {
+  if (!delegation) return {};
+  const profile: Profile = {};
+  if (delegation.choice.mode === 'bb') {
+    profile.coder = toRoleSelection(delegation.choice);
+    const p = delegation.choice.parallel;
+    profile.parallel = p === 2 || p === 3 || p === 4 ? p : 1;
+  }
+  if (delegation.verify.mode === 'bb') {
+    profile.verifier = toRoleSelection(delegation.verify);
+  }
+  if (delegation.review.mode === 'bb') {
+    profile.reviewer = toRoleSelection(delegation.review);
+  }
+  return profile;
+}
+
+/** Returns `true` when `overrides` defines none of the Git keys, so project Git defaults are inherited. */
+export function isGitInherited(overrides: Profile | null | undefined): boolean {
+  if (!overrides) return true;
+  return GIT_SETTING_KEYS.every(key => !Object.hasOwn(overrides, key) || overrides[key] === undefined);
+}
+
+/** Returns a shallow copy of `profile` with legacy Handoff overrides removed for the given shared delegation roles. */
+export function stripSharedRoleOverrides(profile: Profile, roles: readonly ('implement' | 'verify' | 'review')[]): Profile {
+  const copy: Profile = { ...profile };
+  for (const roleName of roles) {
+    if (roleName === 'implement') {
+      delete copy.coder;
+      delete copy.parallel;
+    } else if (roleName === 'verify') {
+      delete copy.verifier;
+    } else if (roleName === 'review') {
+      delete copy.reviewer;
+    }
+  }
+  return copy;
+}
 
 export function resolveSettings(seed: z.infer<typeof role>, ...layers: Profile[]): Settings {
   const roleDefaults = Object.fromEntries(modelRoles.map(key => [key, seed]));
@@ -56,9 +130,17 @@ export function enabledRoles(s: Settings): ModelRole[] {
 }
 
 export function checkCommands(s: Settings) {
-  return { verify: ['$aif-verify', ...(s.strict ? ['--strict'] : [])].join(' '),
-    review: ['$aif-review', ...(s.check ? ['+check'] : []), ...(s.coupling ? ['+coupling'] : [])].join(' ') };
+  return { verify: [`${skillPrefix(s.verifier?.providerId)}aif-verify`, ...(s.strict ? ['--strict'] : [])].join(' '),
+    review: [`${skillPrefix(s.reviewer?.providerId)}aif-review`, ...(s.check ? ['+check'] : []), ...(s.coupling ? ['+coupling'] : [])].join(' ') };
 }
 
-export const settingsView = z.object({ effective: settingsSchema, overrides: profileSchema,
-  inheritedVerify: z.enum(['normal','strict','lenient']), issues: z.array(z.string()), locked: z.boolean(), started: z.boolean() });
+export const settingsView = z.object({
+  effective: settingsSchema,
+  overrides: profileSchema,
+  inheritedVerify: z.enum(['normal', 'strict', 'lenient']),
+  inheritedGit: projectGitSchema.default(DEFAULT_PROJECT_GIT),
+  gitInherited: z.boolean().default(true),
+  issues: z.array(z.string()),
+  locked: z.boolean(),
+  started: z.boolean(),
+});

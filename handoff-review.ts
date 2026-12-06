@@ -3,22 +3,26 @@ import { createHash } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { parseReplyGate } from './gate.ts';
-import { GateLedger,attributeRework,gateFacts,type GateAttempt,type ManualRework } from './handoff-gates.ts';
+import { GateLedger,attributeRework,gateFacts,normalizeSha,taskIdNum,type GateAttempt,type ManualRework } from './handoff-gates.ts';
 import type { HandoffStore } from './handoff-store.ts';
-import { checksByPhase,matchesCheckCommand } from './handoff-commands.ts';
+import { checksByPhase,matchCommandEvidence } from './handoff-commands.ts';
 import { reportBlock } from './handoff-plan-model.ts';
-import { checkCommands } from './handoff-settings.ts';
+import { checkCommands, HANDOFF_WORKER_GUARD, skillPrefix } from './handoff-settings.ts';
 import type { ResultContext } from './handoff-results.ts';
 import type { HandoffRun,GateResult } from './model.ts';
 
 const finding=z.object({id:z.string().regex(/^[\w.-]{1,100}$/),section:z.enum(['critical','suggestion']),text:z.string().trim().min(1),
   files:z.array(z.string()),input:z.string(),expected:z.string(),actual:z.string(),impact:z.string(),evidence:z.string(),
-  mandatory:z.boolean(),basisFiles:z.array(z.string()),taskIds:z.array(z.number().int().positive()).optional()});
+  mandatory:z.boolean(),basisFiles:z.array(z.string()),taskIds:z.array(taskIdNum).optional()});
 const observation=z.string().trim().min(1);
+const changeTaskId = z.union([
+  z.number().int().positive().transform(String),
+  z.string().trim().min(1).transform(v => /^T\d+$/i.test(v) ? v.slice(1) : v),
+]);
 const draft=z.object({candidate:z.string(),round:z.number(),items:z.array(finding),
   observations:z.union([observation,z.array(observation).min(1).transform(lines=>lines.join('\n'))]),
   resolved:z.array(z.object({id:z.string(),evidence:z.string().trim().min(1),basisFiles:z.array(z.string()).min(1)})).default([]),
-  changes:z.array(z.object({file:z.string(),taskId:z.string(),reason:z.string().trim().min(1),behavior:z.boolean()})).default([])});
+  changes:z.array(z.object({file:z.string(),taskId:changeTaskId,reason:z.string().trim().min(1),behavior:z.boolean()})).default([])});
 export type Finding=z.infer<typeof finding>;
 type Role='review'|'tests'|'security';
 export type Source={role:Role;attempt:string;thread:string;draft:z.infer<typeof draft>;gate:GateResult|null;checks?:{command:string;seq:number;exit:number;output?:string}[]};
@@ -28,7 +32,7 @@ export function reviewSource(role:Role,a:GateAttempt,run:HandoffRun,files:string
   if(role!=='tests' && (parsed.error||parsed.warning||parsed.gate?.gate!==role))throw new Error('Нет действительного '+role+' gate: '+(parsed.error??parsed.warning??a.id));
   if(parsed.gate?.blockers.some(b=>b.id==='review-validation-failed'))throw new Error('Review ожидает технического результата валидации.');
   const result=draft.parse(reportBlock('handoff-review',role==='tests'?a.value??'':parsed.prose));
-  if(result.candidate!==run.candidate||result.round!==run.reviewRound)throw new Error('Ответ относится к другой версии Review.');
+  if(normalizeSha(result.candidate)!==run.candidate||result.round!==run.reviewRound)throw new Error('Ответ относится к другой версии Review.');
   if(new Set(result.items.map(f=>f.id)).size!==result.items.length)throw new Error('Повторяющийся ID замечания.');
   if(parsed.gate?.blockers.some(b=>!result.items.some(f=>f.id===b.id))){
     throw new Error('Не хватает материалов по блокеру '+role+'.');
@@ -143,8 +147,8 @@ export class HandoffReview extends GateLedger{
         if(!selection)throw new Error('Не выбрана модель '+role+'.');
         const instructions={review:checkCommands(c.settings).review+' в режиме подготовки черновика. Передай черновик координатору до prepare/dispatch/finish; все дополнительные роли координирует Handoff. Обоснуй связь каждого изменения с Task.',
           tests:'Проверь качество тестов. Укажи защищаемое поведение, реальные ошибки, прежнее покрытие, ослабленные assertions, лишние mock и пробелы. Сопоставь результаты существующей проверки до и после изменения по материалам.',
-          security:'Выполни статический защитный обзор $aif-security-checklist по текущему коду и diff. '+(c.settings.git?'Используй доступные свидетельства проекта.':'Git выключен. Пропусти scripts/audit.sh и все команды Git; проверка отслеживания .env неприменима. Проверь остальные применимые критерии по снимку.')};
-        const message=[instructions[role],'Работай только на чтение. Не запускай дочерние роли.',
+          security:`Выполни статический защитный обзор ${skillPrefix(selection.providerId)}aif-security-checklist по текущему коду и diff. `+(c.settings.git?'Используй доступные свидетельства проекта.':'Git выключен. Пропусти scripts/audit.sh и все команды Git; проверка отслеживания .env неприменима. Проверь остальные применимые критерии по снимку.')};
+        const message=[instructions[role],HANDOFF_WORKER_GUARD,'Работай только на чтение. Не запускай дочерние роли.',
           'Запрос: '+run.request,'Ссылки на контекст: '+JSON.stringify(run.contextRefs),'Бриф: '+JSON.stringify(c.brief),'План: '+m.entry+' · версия комплекта документов '+m.version,
           'SHA-256 отдельных файлов плана: '+JSON.stringify(m.documents.map(d=>({file:d.path,sha256:createHash('sha256').update(d.text).digest('hex')}))),
           'Задачи: '+JSON.stringify(m.tasks),'Критерии: '+m.verification,'Авторские отчёты: '+JSON.stringify(reports),
@@ -162,9 +166,9 @@ export class HandoffReview extends GateLedger{
       try {
         const source=reviewSource(role,attempt,run,delta.files,taskIds);
         if(role==='review'&&reviewChecks.length){
-          const facts=(await gateFacts(this.bb,attempt,c.root)).reverse();
+          const facts=await gateFacts(this.bb,attempt,c.root);
           source.checks=reviewChecks.map(command=>{
-            const fact=facts.find(row=>matchesCheckCommand(row.command,command));
+            const fact=matchCommandEvidence(facts,command);
             if(!fact)throw new Error('В журнале Review отсутствует команда: '+command);
             const output=fact.output.length<=8000?fact.output:fact.output.slice(0,4000)+'\n…\n'+fact.output.slice(-4000);
             return {command,seq:fact.seq,exit:fact.exit,output};
