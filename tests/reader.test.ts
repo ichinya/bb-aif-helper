@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { collectSnapshot, inheritedGitConfig, parseYaml, safeRelative, taskList, lastGate } from '../reader.ts';
-import { DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
+import { collectSnapshot, parseYaml, probeWorkspace, safeRelative, taskList, lastGate } from '../reader.ts';
 import { fixture } from './fixtures.ts';
 import { markPlanVerified } from '../plan-document.ts';
 import { planVerification } from '../plan-verification.ts';
@@ -469,53 +469,6 @@ test('taskList keeps implement-coordinator marks [~] and [!] as open tasks', () 
   assert.deepEqual(tasks.map(t => [t.id, t.done]), [['1', false], ['2', false], ['3', true]]);
 });
 
-test('inheritedGitConfig reads project git settings and falls back safely on missing, invalid, or malformed config', async () => {
-  const f = await fixture();
-  try {
-    await fs.unlink(path.join(f.root, '.ai-factory/config.yaml'));
-    assert.deepEqual(await inheritedGitConfig(f.root), DEFAULT_PROJECT_GIT);
-
-    await f.write('.ai-factory/config.yaml', [
-      'git:',
-      '  enabled: false',
-      '  base_branch: dev',
-      '  create_branches: true',
-      '  branch_prefix: feat/',
-      '  skip_push_after_commit: true',
-    ].join('\n'));
-    assert.deepEqual(await inheritedGitConfig(f.root), {
-      git: false,
-      baseBranch: 'dev',
-      createPlanBranch: true,
-      branchPrefix: 'feat/',
-      skipPushPrompt: true,
-    });
-
-    for (const invalidBase of ['..bad', '-flag']) {
-      await f.write('.ai-factory/config.yaml', [
-        'git:',
-        '  enabled: false',
-        `  base_branch: ${invalidBase}`,
-        '  create_branches: true',
-        '  branch_prefix: feat/',
-        '  skip_push_after_commit: true',
-      ].join('\n'));
-      assert.deepEqual(await inheritedGitConfig(f.root), {
-        git: false,
-        baseBranch: DEFAULT_PROJECT_GIT.baseBranch,
-        createPlanBranch: true,
-        branchPrefix: 'feat/',
-        skipPushPrompt: true,
-      });
-    }
-
-    await f.write('.ai-factory/config.yaml', 'git:\n  enabled: [unclosed\n');
-    assert.deepEqual(await inheritedGitConfig(f.root), DEFAULT_PROJECT_GIT);
-  } finally {
-    await f.cleanup();
-  }
-});
-
 test('collect maps BB claude-code provider to the claude AI Factory installation in multi-agent repos', async () => {
   const f = await fixture();
   try {
@@ -538,5 +491,54 @@ test('collect maps BB claude-code provider to the claude AI Factory installation
     assert.ok(!s.diagnostics.some(d => d.includes('установка не найдена')));
   } finally {
     await f.cleanup();
+  }
+});
+
+test('collect falls back to installed project skills for acp-antigravity when BB providerSkills is empty', async () => {
+  const f = await fixture();
+  try {
+    await f.write('.ai-factory.json', JSON.stringify({
+      version: '2.23.0',
+      agents: [{ id: 'claude', skillsDir: '.claude/skills', installedSkills: ['aif-commit', 'aif-implement', 'aif-plan'] }],
+    }));
+    await f.write('.claude/skills/aif-commit/SKILL.md', '# Commit\n');
+    await f.write('.claude/skills/aif-implement/SKILL.md', '# Implement\n');
+    await f.write('.claude/skills/aif-plan/SKILL.md', '# Plan\n');
+    const s = await collectSnapshot({
+      root: f.root, target: '', phase: 'unknown', runtime: 'acp-antigravity', providerSkills: [],
+      sourceRepo: '', checkUpdates: false, upstreamRepo: '', upstreamRef: 'main',
+    });
+    assert.ok(s.skills.includes('aif-commit'), 'acp-antigravity must resolve installed project aif-commit');
+    assert.ok(s.skills.includes('aif-implement'), 'acp-antigravity must resolve installed project aif-implement');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('probeWorkspace classifies missing, empty, unconfigured-with-code, and configured git workspaces', async () => {
+  const exec = promisify(execFile);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'aif-probe-'));
+  try {
+    const missing = await probeWorkspace(path.join(root, 'does-not-exist'));
+    assert.deepEqual(missing, { exists: false, configured: false, isEmpty: true, hasGit: false, hasGitHead: false });
+
+    const empty = await probeWorkspace(root);
+    assert.deepEqual(empty, { exists: true, configured: false, isEmpty: true, hasGit: false, hasGitHead: false });
+
+    await exec('git', ['init', '-b', 'main'], { cwd: root });
+    const gitNoHead = await probeWorkspace(root);
+    assert.deepEqual(gitNoHead, { exists: true, configured: false, isEmpty: true, hasGit: true, hasGitHead: false });
+
+    await fs.writeFile(path.join(root, 'README.md'), '# Demo\n');
+    const withCodeNoAif = await probeWorkspace(root);
+    assert.deepEqual(withCodeNoAif, { exists: true, configured: false, isEmpty: false, hasGit: true, hasGitHead: false });
+
+    await fs.writeFile(path.join(root, '.ai-factory.json'), JSON.stringify({ version: '2.23.0', agents: [{ id: 'claude' }] }));
+    await exec('git', ['add', '-A'], { cwd: root });
+    await exec('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'], { cwd: root });
+    const configured = await probeWorkspace(root);
+    assert.deepEqual(configured, { exists: true, configured: true, isEmpty: false, hasGit: true, hasGitHead: true });
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
   }
 });

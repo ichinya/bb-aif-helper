@@ -1,32 +1,33 @@
-import { reviewHelper } from './handoff-review-helper.ts';
-import { releaseCandidateFiles,commitCandidate,saveTaskReport,captureCandidate,candidateDiff,preparePatch,applyPatch } from './handoff-candidate.ts';
-import { checkpointGroup } from './handoff-checkpoint.ts';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { handoffWorkspace, resolveSkillFile } from './handoff-workspace.ts';
-import { planDestination, preparePlanBranch, loadManifest, updatePlanBundle } from './handoff-plan.ts';
 import { experimental_defineHostEntry } from '@get-bb/plugin-sdk';
 import type { ExperimentalHostRpcContext, ExperimentalHostWatchEvent } from '@get-bb/plugin-sdk';
 import { hostContract, hostSignals } from './contract.ts';
-import { collectSnapshot, inheritedVerifyMode, inheritedGitOverrides, handoffEntryFacts } from './reader.ts';
+import { collectSnapshot, probeWorkspace, resolveSkillFile } from './reader.ts';
 import { readDelegation, writeDelegation } from './delegation.ts';
+import { readAifProjectConfigHost, writeAifProjectConfigHost } from './host-aif-config.ts';
 import { savePlanDocument, markPlanVerified } from './plan-document.ts';
 import { WATCH_IGNORED, relevantChange } from './live-updates.ts';
 import { createWorktree, removeWorktree } from './worktree.ts';
 import { bringBack, headCommit, readBrief } from './parallel-git.ts';
+import { hwaHandlers } from './lib/handoff-core/seam/host-handlers.ts';
 
 type Subscription = { dispose(): Promise<void> };
 type HostContext = ExperimentalHostRpcContext<typeof hostSignals>;
-type WatchEntry = { subs: Subscription[]; dirs: Set<string> };
+type WatchEntry = { root: string; subs: Subscription[]; dirs: Set<string> };
 const watches = new Map<string, WatchEntry>();
 const disposeAll = (subs: Subscription[] | undefined) => Promise.all((subs ?? []).map(sub => sub.dispose().catch(() => {})));
+const canonicalWatchKey = async (root: string) => {
+  const resolved = await realpath(root).catch(() => path.resolve(root));
+  return process.platform === 'win32' || process.platform === 'darwin' ? resolved.toLowerCase() : resolved;
+};
 const WATCH_OPTIONS = { debounceMs: 300, maxWaitMs: 1000 };
 // BB shares one native watcher per directory: when BB's own workspace watcher on the same root
 // skips a git-ignored directory (.ai-factory/, .bb/), a root subscription never sees changes
 // there. A second subscription rooted at the directory itself does.
 const SEPARATE_DIRS = ['.ai-factory', '.bb/aif-helper'];
 
-const watchListener = (root: string, context: HostContext) =>
+const watchListener = (key: string, root: string, context: HostContext) =>
   async (event: ExperimentalHostWatchEvent, base: string) => {
     try {
         if (event.kind === 'changed') {
@@ -38,8 +39,8 @@ const watchListener = (root: string, context: HostContext) =>
         } else if (event.kind === 'rescan-required') {
           await context.experimental_emitSignal('filesChanged', { root });
         } else {
-          const current = watches.get(root);
-          watches.delete(root);
+          const current = watches.get(key);
+          watches.delete(key);
           await disposeAll(current?.subs);
           await context.experimental_emitSignal('watchLost', { root, reason: event.message.slice(0, 500) });
         }
@@ -51,16 +52,12 @@ const isDirectory = (target: string) => stat(target).then(st => st.isDirectory()
 // A separate dir can appear after watch (savePlan creates .bb/aif-helper/): subscribe it then.
 // Best-effort — the plan is already saved, so a watch failure must not fail the RPC.
 const addSeparateWatches = async (root: string, context: HostContext) => {
-  let key = root;
-  let entry = watches.get(key);
-  if (!entry) {
-    const real = await realpath(root).catch(() => null);
-    if (real && real !== key) { key = real; entry = watches.get(key); }
-  }
+  const key = await canonicalWatchKey(root);
+  const entry = watches.get(key);
   if (!entry) return;
-  const listener = watchListener(key, context);
+  const listener = watchListener(key, entry.root, context);
   for (const dir of SEPARATE_DIRS) {
-    const full = path.join(key, dir);
+    const full = path.join(entry.root, dir);
     if (entry.dirs.has(dir) || !await isDirectory(full)) continue;
     try {
       const sub = await context.experimental_watch({ rootPath: full, ...WATCH_OPTIONS }, event => listener(event, full));
@@ -71,8 +68,6 @@ const addSeparateWatches = async (root: string, context: HostContext) => {
   }
 };
 
-export { handoffWorkspace };
-
 export default experimental_defineHostEntry({
   contract: hostContract,
   experimental_signals: hostSignals,
@@ -82,8 +77,11 @@ export default experimental_defineHostEntry({
       await readDelegation(input.root).catch(() => undefined);
       return collectSnapshot(input, context.signal);
     },
-    delegation: input => readDelegation(input.root),
+    probeWorkspace: (input, context) => probeWorkspace(input.root, context.signal),
+    delegation: input => readDelegation(input.root, { readOnly: input.readOnly }),
     setDelegation: input => writeDelegation(input.root, input.choice, input.role),
+    readAifConfig: input => readAifProjectConfigHost(input.root),
+    writeAifConfig: input => writeAifProjectConfigHost(input.root, input.patch),
     savePlan: async (input, context) => {
       const result = await savePlanDocument(input);
       await addSeparateWatches(input.root, context);
@@ -91,17 +89,6 @@ export default experimental_defineHostEntry({
     },
     markPlanVerified: input => markPlanVerified(input),
     createWorktree: input => createWorktree(input),
-    planDestination, preparePlanBranch, loadManifest: input => loadManifest(input), updatePlanBundle,
-    commitCandidate:input=>commitCandidate(input),
-    reviewHelper,
-    saveTaskReport:input=>saveTaskReport(input),
-    releaseCandidateFiles:input=>releaseCandidateFiles(input),
-    captureCandidate:input=>captureCandidate(input),candidateDiff:input=>candidateDiff(input),
-    preparePatch:input=>preparePatch(input),applyPatch:input=>applyPatch(input),
-    checkpointGroup:input=>checkpointGroup(input), handoffEntryFacts,
-    handoffConfig: ({ root }) => inheritedVerifyMode(root),
-    handoffGitConfig: ({ root }) => inheritedGitOverrides(root),
-    handoffWorkspace,
     resolveSkillFile,
     removeWorktree: input => removeWorktree(input),
     headCommit: input => headCommit(input),
@@ -109,8 +96,9 @@ export default experimental_defineHostEntry({
     readBrief: input => readBrief(input),
     watch: async (input, context) => {
       const root = input.root;
-      if (watches.has(root)) return { ok: true as const };
-      const listener = watchListener(root, context);
+      const key = await canonicalWatchKey(root);
+      if (watches.has(key)) return { ok: true as const };
+      const listener = watchListener(key, root, context);
       const subs: Subscription[] = [await context.experimental_watch({ rootPath: root, ignoredPaths: WATCH_IGNORED, ...WATCH_OPTIONS }, event => listener(event, root))];
       const dirs = new Set<string>();
       try {
@@ -122,17 +110,19 @@ export default experimental_defineHostEntry({
           }
         }
       } catch (error) { await disposeAll(subs); throw error; }
-      watches.set(root, { subs, dirs });
+      watches.set(key, { root, subs, dirs });
       return { ok: true as const };
     },
     unwatch: async input => {
-      const current = watches.get(input.root);
+      const key = await canonicalWatchKey(input.root);
+      const current = watches.get(key);
       if (current) {
-        watches.delete(input.root);
+        watches.delete(key);
         await disposeAll(current.subs);
       }
       return { ok: true as const };
     },
+    ...hwaHandlers,
   },
   dispose: async () => {
     const pending = [...watches.values()];

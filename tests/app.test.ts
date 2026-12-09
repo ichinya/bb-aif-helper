@@ -7,6 +7,7 @@ import { workflowActions } from '../workflow.ts';
 import { lockUnchangedChecks } from '../check-actions.ts';
 import { parseReplyGate } from '../gate.ts';
 import { rpcContract } from '../contract.ts';
+import { DEFAULT_HANDOFF_SETTINGS, DEFAULT_PROJECT_GIT } from '../handoff-settings.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
 for (const key of ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'MutationObserver', 'getComputedStyle', 'CustomEvent']) Object.defineProperty(globalThis, key, { configurable: true, value: (dom.window as any)[key] });
@@ -1074,6 +1075,32 @@ test('composer with text plus a chip submits the command with the draft as the t
     assert.equal(slot.inspection.composer.text, '');
   } finally { slot.lifecycle.unmount(); }
 });
+test('standalone /aif-commit chip submits without composer draft text and preserves the user draft', async () => {
+  const { createElement, useLayoutEffect } = await import('react');
+  const { useComposer } = await import('@get-bb/plugin-sdk/app');
+  let submittedText = '';
+  function Wrapper() {
+    const c = useComposer();
+    useLayoutEffect(() => { if (c.text === '/aif-commit') submittedText = c.text; }, [c.text]);
+    return createElement(banner.component, {});
+  }
+  const slot = renderSlot({ component: Wrapper }, {}, {
+    composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'Сделай архитектурный рефакторинг' },
+    rpc: {
+      suggestions: () => ({ ...suggestedData(), items: [{ id: 'aif-commit', command: '/aif-commit', available: true, reason: 'Следующий шаг' }] }),
+      runSuggestion: () => ({ sent: false, message: 'Отправлено', command: '/aif-commit',
+        data: { source: 'aif-chat', sourceKey: 'c'.repeat(64), commandId: 'aif-commit', fingerprint: 'a'.repeat(64), gate: null } }),
+      dismissSuggestion: () => ({ dismissed: true }),
+    },
+  });
+  try {
+    const button = await slot.findByRole('button', { name: '/aif-commit' });
+    fireEvent.click(button);
+    await waitFor(() => assert.equal(slot.inspection.composer.submits.length, 1));
+    assert.equal(submittedText, '/aif-commit');
+    await waitFor(() => assert.equal(slot.inspection.composer.text, 'Сделай архитектурный рефакторинг'));
+  } finally { slot.lifecycle.unmount(); }
+});
 test('stale chip result shows a notice without touching the composer or dismissing', async () => {
   let dismissals = 0;
   const slot = renderSlot(banner, {}, { composer: { scope: { kind: 'thread', threadId: 'thr_test' }, text: 'Keep draft' }, rpc: {
@@ -1901,20 +1928,16 @@ test('Settings tab shows «Заданы» on populated «По умолчанию
         projectId: 'proj_test', mode: 'aif', scopeKey: 'project:proj_test',
         scopeLevel: 'project', scopeLabel: 'demo', inherited: false, projectMode: 'aif',
       }),
-      chipScoring: () => scoringView(),
       handoffSettings: () => ({
-        effective: {
-          planMode: 'full', control: 'manual', explore: false, grilling: false, exploreModel: null,
-          planner: null, improve: false, improveModel: null, improveLimit: 2, peer: false, peerModel: null,
-          coder: null, parallel: 1, verifier: null, reviewer: null, verifyLimit: 2, reviewLimit: 2,
-          strict: false, check: false, checkModel: null, coupling: false, tests: false, testsModel: null,
-          security: false, securityModel: null, git: true, baseBranch: 'main', branchPrefix: 'feature/',
-          createPlanBranch: false, skipPushPrompt: false,
-        },
-        offerResearch: false, overrides: {}, inheritedVerify: 'normal',
-        inheritedGit: { git: true, baseBranch: 'main', createPlanBranch: false, branchPrefix: 'feature/', skipPushPrompt: false },
-        gitInherited: true, issues: [], locked: false, started: false,
+        effective: { ...DEFAULT_HANDOFF_SETTINGS },
+        overrides: {},
+        inheritedVerify: 'normal',
+        inheritedGit: { ...DEFAULT_PROJECT_GIT },
+        gitInherited: true,
+        issues: [],
+        permissions: { canEditRoles: true, canEditPlanMode: true, canEditCycle: true, lockReason: null },
       }),
+      chipScoring: () => scoringView(),
     },
   });
   try {
@@ -1939,7 +1962,6 @@ test('Settings tab shows «Заданы» on populated «По умолчанию
     slot.getByText('Модель для выполнения задач плана (/aif-implement)');
     slot.getByText('Модели для веб- и код-разведки (/aif-plan, /aif-scout)');
     slot.getByText('Модели по умолчанию для новых проектов');
-    slot.getByText('Настройки автоматического цикла Handoff');
     slot.getByText('Проценты вероятности на кнопках-подсказках');
 
     fireEvent.click(hintsBtn);

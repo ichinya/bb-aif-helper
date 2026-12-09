@@ -10,7 +10,6 @@ import { BUILD_FILES, DOCKER_FILES, readinessSteps, type ReadinessFacts } from '
 import { BASIC_PLAN_ROOTS, usesBasicWorkflow, isCompletedPlan } from './basic-workflow.ts';
 import { planVerification } from './plan-verification.ts';
 import { planSettings, supportsAif222 } from './aif222.ts';
-import { DEFAULT_PROJECT_GIT, projectGitSchema, type ProjectGit } from './handoff-settings.ts';
 
 const exec = promisify(execFile);
 const MAX_FILE = 1024 * 1024;
@@ -244,67 +243,65 @@ export async function findSkillInstall(read: Reader, meta: Record<string, any> |
   return null;
 }
 
-export async function installedHandoffSkill(read: Reader, name: string) {
-  const meta = await read.json('.ai-factory.json') ?? {};
-  const found = await findSkillInstall(read, meta, name);
-  return found ? { text: found.skill, rel: found.dir } : null;
-}
+const FALLBACK_SKILL_DIRS = ['.claude/skills', '.agents/skills', '.codex/skills', '.gemini/skills'];
 
-export async function handoffEntryFacts({ root, gitEnabled, baseBranch, inspectExplore = true }: { root: string; gitEnabled: boolean; baseBranch?: string; inspectExplore?: boolean }) {
-  const branch = gitEnabled ? (await git(root, ['branch','--show-current'])) || null : null;
-  let gitError: string | null = null;
-  if (gitEnabled) {
-    const headCommit = await git(root, ['rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}']);
-    if (!headCommit) {
-      gitError = 'Текущий коммит Git (HEAD) отсутствует или повреждён в этом репозитории. Почините Git или отключите Git в настройках «Цикл Handoff».';
-    } else if (baseBranch) {
-      const baseCommit = await git(root, ['rev-parse', '--verify', '--end-of-options', `${baseBranch}^{commit}`]);
-      if (!baseCommit) {
-        gitError = `Базовая ветка Git «${baseBranch}» не найдена или повреждена в этом репозитории. Почините Git, укажите другую базовую ветку или отключите Git в настройках «Цикл Handoff».`;
-      }
-    }
-  }
-  let skill: string | null = null;
-  if (inspectExplore) {
-    const read = new Reader(await fs.realpath(root));
-    skill = (await installedHandoffSkill(read, 'aif-explore'))?.text ?? null;
-  }
-  return { explore: !!skill, grilling: !!skill?.includes('<!-- aif-ext:aif-ext-grilling:aif-explore:prepend:start -->'), branch, ...(gitError ? { gitError } : {}) };
-}
-
-export async function inheritedVerifyMode(root: string) {
-  const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
-  const mode = text && parseYaml(text).workflow?.verify_mode;
-  return mode === 'strict' || mode === 'lenient' ? mode as 'strict' | 'lenient' : 'normal';
-}
-
-export async function inheritedGitOverrides(root: string): Promise<Partial<ProjectGit>> {
-  const text = await new Reader(await fs.realpath(root)).read('.ai-factory/config.yaml');
-  if (!text) return {};
-  let parsed: Record<string, any>;
+/** Locate an installed AI Factory SKILL.md inside the workspace checkout for cross-provider fallback. */
+export async function resolveSkillFile({ root, skill }: { root: string; skill: string }): Promise<{ path: string | null }> {
+  if (!/^aif(?:-[a-z0-9]+)*$/.test(skill)) return { path: null };
+  const checkout = await fs.realpath(root).catch(() => null);
+  if (!checkout) return { path: null };
+  const dirs = new Set<string>();
   try {
-    parsed = parseYaml(text);
-  } catch {
-    return {};
+    const raw = JSON.parse(await fs.readFile(path.join(checkout, '.ai-factory.json'), 'utf8')) as { agents?: Array<{ skillsDir?: unknown }> };
+    for (const agent of raw.agents ?? []) {
+      if (typeof agent?.skillsDir === 'string' && agent.skillsDir.trim()) dirs.add(agent.skillsDir.trim());
+    }
+  } catch { /* no .ai-factory.json or invalid JSON */ }
+  for (const d of FALLBACK_SKILL_DIRS) dirs.add(d);
+  for (const rawDir of dirs) {
+    const clean = rawDir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!clean || clean.split('/').some(p => !p || p === '.' || p === '..' || p === '.git')) continue;
+    const candidate = path.join(checkout, clean, skill, 'SKILL.md');
+    try {
+      const real = await fs.realpath(candidate);
+      const rel = path.relative(checkout, real);
+      if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
+      if ((await fs.stat(real)).isFile()) return { path: `${clean}/${skill}/SKILL.md` };
+    } catch { /* missing */ }
   }
-  const raw = parsed.git;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const overrides: Partial<ProjectGit> = {};
-  if (typeof raw.enabled === 'boolean') overrides.git = raw.enabled;
-  const baseRaw = typeof raw.base_branch === 'string' ? raw.base_branch.trim() : '';
-  const baseParsed = baseRaw ? projectGitSchema.shape.baseBranch.safeParse(baseRaw) : null;
-  if (baseParsed?.success) overrides.baseBranch = baseParsed.data;
-  if (typeof raw.create_branches === 'boolean') overrides.createPlanBranch = raw.create_branches;
-  const prefixParsed = typeof raw.branch_prefix === 'string'
-    ? projectGitSchema.shape.branchPrefix.safeParse(raw.branch_prefix)
-    : null;
-  if (prefixParsed?.success) overrides.branchPrefix = prefixParsed.data;
-  if (typeof raw.skip_push_after_commit === 'boolean') overrides.skipPushPrompt = raw.skip_push_after_commit;
-  return overrides;
+  return { path: null };
 }
 
-export async function inheritedGitConfig(root: string): Promise<ProjectGit> {
-  return projectGitSchema.parse({ ...DEFAULT_PROJECT_GIT, ...(await inheritedGitOverrides(root)) });
+const PROBE_IGNORED_ENTRIES = new Set([
+  '.git', '.DS_Store', 'Thumbs.db', 'desktop.ini',
+  '.bb', '.bb-aif-helper', '.ai-factory', '.ai-factory.json',
+  '.claude', '.codex', '.gemini', '.agents', '.cursor', '.opencode', '.windsurf',
+]);
+
+export async function probeWorkspace(
+  rawRoot: string,
+  signal?: AbortSignal,
+): Promise<{ exists: boolean; configured: boolean; isEmpty: boolean; hasGit: boolean; hasGitHead: boolean }> {
+  let root: string;
+  try {
+    const st = await fs.stat(rawRoot);
+    if (!st.isDirectory()) return { exists: false, configured: false, isEmpty: true, hasGit: false, hasGitHead: false };
+    root = await fs.realpath(rawRoot);
+  } catch {
+    return { exists: false, configured: false, isEmpty: true, hasGit: false, hasGitHead: false };
+  }
+  const read = new Reader(root);
+  const [meta, entries, inside, head] = await Promise.all([
+    read.json('.ai-factory.json').catch(() => null),
+    fs.readdir(root).catch(() => [] as string[]),
+    git(root, ['rev-parse', '--is-inside-work-tree'], signal),
+    git(root, ['rev-parse', '--verify', 'HEAD'], signal),
+  ]);
+  const configured = !!meta && typeof meta === 'object' && !Array.isArray(meta) && Object.keys(meta).length > 0;
+  const isEmpty = !entries.some(name => !PROBE_IGNORED_ENTRIES.has(name));
+  const hasGit = inside === 'true';
+  const hasGitHead = hasGit && !!head && /^[0-9a-f]{40,}$/i.test(head);
+  return { exists: true, configured, isEmpty, hasGit, hasGitHead };
 }
 export async function collectSnapshot(input: HostInput, signal?: AbortSignal): Promise<Snapshot> {
   const root = await fs.realpath(input.root);
@@ -350,20 +347,43 @@ export async function collectSnapshot(input: HostInput, signal?: AbortSignal): P
     if ('fix_mode' in workflow && mode !== workflow.fix_mode) s.diagnostics.push('workflow.fix_mode некорректен; AI Factory использует ask.');
     if ('fix_patch' in workflow && typeof workflow.fix_patch !== 'boolean') s.diagnostics.push('workflow.fix_patch должен быть boolean; AI Factory использует true.');
   }
-  const normalizedRuntime = input.runtime === 'claude-code' ? 'claude' : input.runtime;
+  const normalizedRuntime =
+    input.runtime === 'claude-code'
+      ? 'claude'
+      : (input.runtime === 'acp-antigravity' || input.runtime === 'antigravity-pool' || input.runtime.startsWith('antigravity-'))
+        ? 'antigravity'
+        : input.runtime;
   let agent = installs.find((v: any) => v.id === normalizedRuntime);
   if (agent && input.runtime !== normalizedRuntime) s.runtime = normalizedRuntime;
-  // AI Factory can register the shared .agents/skills target as codex or universal,
-  // while BB exposes the same Codex installation as codex-app. Prefer exact IDs;
-  // never borrow another runtime's private skill directory.
-  if (!agent && ['codex', 'codex-app'].includes(input.runtime)) {
-    const sibling = input.runtime === 'codex-app' ? 'codex' : 'codex-app';
-    const shared = installs.filter((v: any) => [sibling, 'universal'].includes(v.id)
+  // AI Factory can register the shared .agents/skills target as codex, codex-app,
+  // antigravity, or universal. Prefer exact IDs; never borrow another runtime's
+  // private skill directory.
+  if (!agent && ['codex', 'codex-app', 'antigravity'].includes(normalizedRuntime)) {
+    const siblings = normalizedRuntime === 'codex-app'
+      ? ['codex', 'antigravity', 'universal']
+      : normalizedRuntime === 'codex'
+        ? ['codex-app', 'antigravity', 'universal']
+        : ['codex-app', 'universal', 'codex'];
+    const shared = installs.filter((v: any) => siblings.includes(v.id)
       && str(v.skillsDir)?.replaceAll('\\', '/') === '.agents/skills');
-    agent = shared.find((v: any) => v.id === sibling) ?? shared.find((v: any) => v.id === 'universal');
+    for (const candidateId of siblings) {
+      agent = shared.find((v: any) => v.id === candidateId);
+      if (agent) break;
+    }
     if (agent) s.diagnostics.push(`Для ${input.runtime} используется общая установка ${agent.id} в .agents/skills.`);
   }
-  if (!agent && input.providerSkills === undefined && installs.length === 1) { agent = installs[0]; s.runtime = String(agent.id); }
+  if (!agent && !input.providerSkills?.length && installs.length === 1) {
+    agent = installs[0];
+    if (input.providerSkills === undefined) s.runtime = String(agent.id);
+    else s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из ${agent.id} (${str(agent.skillsDir) ?? '.ai-factory.json'}).`);
+  }
+  if (!agent && !input.providerSkills?.length && (input.runtime.startsWith('acp-') || normalizedRuntime === 'antigravity') && installs.length > 1) {
+    agent = installs.find((v: any) => v.id === 'antigravity')
+      ?? installs.find((v: any) => v.id === 'universal')
+      ?? installs.find((v: any) => v.id === 'claude')
+      ?? installs[0];
+    if (agent) s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из ${agent.id} (${str(agent.skillsDir) ?? '.ai-factory.json'}).`);
+  }
   if (!agent && s.configured && input.providerSkills?.length) {
     s.skills.push(...input.providerSkills);
     s.diagnostics.push(`Для ${input.runtime} использованы проектные навыки из каталога BB.`);

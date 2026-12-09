@@ -1,0 +1,260 @@
+--- a/packages/agent/src/subagents/implementer.ts
++++ b/lib/handoff-core/agent/subagents/implementer.ts
+@@ -1,6 +1,17 @@
+-import { existsSync, readFileSync } from "node:fs";
+-import { resolve } from "node:path";
++import { existsSync, readFileSync } from "../../seam/host-fs.js";
+ import {
++  getChangedFilesBetween,
++  getGitStatus,
++  type HwaGitStatus,
++} from "../../seam/host-git.js";
++import { resolve } from "../../seam/host-path.js";
++import {
++  computeWorkspaceChangeEvidence,
++  enforceChecklistSyncEvidence,
++  formatWorkspaceChangeEvidenceForPrompt,
++  type WorkspaceChangeEvidence,
++} from "../../seam/checklist-sync-guard.js";
++import {
+   findProjectById,
+   findTaskById,
+   getLatestReworkComment,
+@@ -75,23 +86,23 @@
+   );
+ }
+ 
+-function readCanonicalPlan(
++async function readCanonicalPlan(
+   task: { isFix: boolean; planPath: string },
+   projectRoot: string,
+-): string | null {
+-  const cfg = getProjectConfig(projectRoot);
++): Promise<string | null> {
++  const cfg = await getProjectConfig(projectRoot);
+   const preferredPath = resolve(
+     projectRoot,
+     task.isFix ? cfg.paths.fix_plan : task.planPath || cfg.paths.plan,
+   );
+-  if (existsSync(preferredPath)) {
+-    const content = readFileSync(preferredPath, "utf8").trim();
++  if (await existsSync(preferredPath)) {
++    const content = (await readFileSync(preferredPath, "utf8")).trim();
+     if (content.length > 0) return content;
+   }
+ 
+   const fallbackPath = resolve(projectRoot, task.isFix ? cfg.paths.plan : cfg.paths.fix_plan);
+-  if (existsSync(fallbackPath)) {
+-    const content = readFileSync(fallbackPath, "utf8").trim();
++  if (await existsSync(fallbackPath)) {
++    const content = (await readFileSync(fallbackPath, "utf8")).trim();
+     if (content.length > 0) return content;
+   }
+ 
+@@ -111,11 +122,37 @@
+   };
+ }
+ 
++async function safeGetGitStatus(projectRoot: string): Promise<HwaGitStatus | null> {
++  try {
++    return await getGitStatus(projectRoot);
++  } catch (err) {
++    log.warn({ projectRoot, err }, "Failed to read git status for checklist sync evidence");
++    return null;
++  }
++}
++
++async function safeGetChangedFilesBetween(
++  projectRoot: string,
++  baseSha: string,
++  headSha: string,
++): Promise<string[]> {
++  try {
++    return await getChangedFilesBetween(projectRoot, baseSha, headSha);
++  } catch (err) {
++    log.warn(
++      { projectRoot, baseSha, headSha, err },
++      "Failed to list committed files for checklist sync evidence",
++    );
++    return [];
++  }
++}
++
+ async function runChecklistSyncQuery(input: {
+   task: TaskRow;
+   projectRoot: string;
+   planText: string;
+   implementationResult: string;
++  workspaceEvidence: WorkspaceChangeEvidence;
+ }): Promise<string> {
+   const prompt = `You are finalizing task checklist state in a markdown implementation plan.
+ 
+@@ -125,6 +162,9 @@
+ TASK DESCRIPTION:
+ ${input.task.description}
+ 
++WORKSPACE CHANGE EVIDENCE:
++${formatWorkspaceChangeEvidenceForPrompt(input.workspaceEvidence)}
++
+ IMPLEMENTATION RESULT LOG (source of truth for what was done):
+ ${input.implementationResult}
+ 
+@@ -139,7 +179,8 @@
+ 3) Do not rewrite structure, titles, ordering, prose, or dependencies.
+ 4) Preserve all unchecked tasks that are not completed yet.
+ 5) Output markdown only.
+-6) Do not use tools or subagents.`;
++6) Do not use tools or subagents.
++7) Do not mark a task requiring new tests as "[x]" unless new or modified test files are present; reporting that existing tests passed is not sufficient.`;
+ 
+   const workflowSpec = createRuntimeWorkflowSpec({
+     workflowKind: "implementer_checklist_sync",
+@@ -187,7 +228,7 @@
+   // release us to the current HEAD — `restorePersistedBranch` throws instead
+   // of the "skipped" shortcut `ensureFeatureBranch` uses.
+   if (task.branchName && !task.isFix) {
+-    restorePersistedBranch({
++    await restorePersistedBranch({
+       projectRoot,
+       taskId,
+       persistedBranchName: task.branchName,
+@@ -199,8 +240,8 @@
+   const implementerBudget = project?.implementerMaxBudgetUsd ?? null;
+   const useSubagents = task.useSubagents;
+   const executionName = useSubagents ? AGENT_NAME : "aif-implement";
+-  const cfg = getProjectConfig(projectRoot);
+-  const canonicalPlan = readCanonicalPlan(task, projectRoot);
++  const cfg = await getProjectConfig(projectRoot);
++  const canonicalPlan = await readCanonicalPlan(task, projectRoot);
+   const selectedPlan = canonicalPlan ?? task.plan;
+   const effectivePlanPath = task.isFix ? cfg.paths.fix_plan : task.planPath || cfg.paths.plan;
+   const planSection = `@${effectivePlanPath}`;
+@@ -236,7 +277,7 @@
+     const noOpResult =
+       "No pending tasks detected in plan (all tasks already completed). " +
+       "Implementer skipped coordinator execution.";
+-    persistTaskPlanForTask({
++    await persistTaskPlanForTask({
+       taskId,
+       planText: selectedPlan,
+       projectRoot,
+@@ -365,6 +406,8 @@
+     },
+   });
+ 
++  const gitStatusBefore = await safeGetGitStatus(projectRoot);
++
+   const { resultText } = await executeSubagentQuery({
+     taskId,
+     projectRoot,
+@@ -383,7 +426,7 @@
+   // Step 1.4), we MUST block before persisting plan/log — otherwise we
+   // attribute diffs from a different branch to this task.
+   if (task.branchName && !task.isFix) {
+-    assertCurrentBranch(projectRoot, task.branchName);
++    await assertCurrentBranch(projectRoot, task.branchName);
+   }
+ 
+   let finalResultText = resultText;
+@@ -392,7 +435,27 @@
+     throw new Error("Implementer blocked by permissions");
+   }
+ 
+-  let syncedPlan = readCanonicalPlan(task, projectRoot) ?? task.plan;
++  const gitStatusAfter = await safeGetGitStatus(projectRoot);
++  const committedFiles =
++    gitStatusBefore?.isRepo &&
++    gitStatusAfter?.isRepo &&
++    gitStatusBefore.headSha &&
++    gitStatusAfter.headSha &&
++    gitStatusBefore.headSha !== gitStatusAfter.headSha
++      ? await safeGetChangedFilesBetween(
++          projectRoot,
++          gitStatusBefore.headSha,
++          gitStatusAfter.headSha,
++        )
++      : [];
++  const workspaceEvidence = computeWorkspaceChangeEvidence(
++    gitStatusBefore,
++    gitStatusAfter,
++    committedFiles,
++  );
++
++  const beforeSyncPlan = (await readCanonicalPlan(task, projectRoot)) ?? task.plan;
++  let syncedPlan = beforeSyncPlan;
+   let checklistAutoSynced = false;
+   const checklistBeforeSync = getChecklistProgress(syncedPlan);
+ 
+@@ -406,6 +469,7 @@
+       projectRoot,
+       planText: syncedPlan,
+       implementationResult: finalResultText,
++      workspaceEvidence,
+     });
+     if (looksLikeFullPlanUpdate(syncedPlan, repairedPlan)) {
+       syncedPlan = repairedPlan;
+@@ -414,6 +478,34 @@
+       log.warn(
+         { taskId },
+         "Checklist auto-sync returned non-plan-like response, keeping original plan",
++      );
++    }
++  }
++
++  let blockedChecklistItems: string[] = [];
++  if (selectedPlan && syncedPlan) {
++    const guardResult = enforceChecklistSyncEvidence({
++      previousPlan: selectedPlan,
++      candidatePlan: syncedPlan,
++      taskTitle: task.title,
++      taskDescription: task.description,
++      implementationResult: finalResultText,
++      workspaceEvidence,
++    });
++    if (guardResult.blockedItems.length > 0) {
++      syncedPlan = guardResult.plan;
++      blockedChecklistItems = guardResult.blockedItems;
++      if (syncedPlan === beforeSyncPlan) {
++        checklistAutoSynced = false;
++      }
++      log.warn(
++        {
++          taskId,
++          blockedChecklistItems,
++          changedFiles: workspaceEvidence.changedFiles,
++          changedTestFiles: workspaceEvidence.changedTestFiles,
++        },
++        "Checklist sync guard kept task item(s) unchecked because required new test evidence was missing",
+       );
+     }
+   }
+@@ -422,7 +514,7 @@
+   // subagent. Even if the main implementer ended on the right HEAD, the sync
+   // pass can switch branches mid-flow. Re-assert before persisting plan/log.
+   if (task.branchName && !task.isFix) {
+-    assertCurrentBranch(projectRoot, task.branchName);
++    await assertCurrentBranch(projectRoot, task.branchName);
+   }
+ 
+   const checklistAfterSync = getChecklistProgress(syncedPlan);
+@@ -441,6 +533,11 @@
+   if (checklistAutoSynced) {
+     finalResultNotes.push("[note] Plan checklist auto-synced after implementation.");
+   }
++  if (blockedChecklistItems.length > 0) {
++    finalResultNotes.push(
++      `[warning] Checklist sync kept item(s) unchecked without required new test changes: ${blockedChecklistItems.join("; ")}`,
++    );
++  }
+   if (checklistWarning) {
+     finalResultNotes.push(checklistWarning);
+   }
+@@ -451,7 +548,7 @@
+ 
+   const nowIso = new Date().toISOString();
+   if (syncedPlan) {
+-    persistTaskPlanForTask({
++    await persistTaskPlanForTask({
+       taskId,
+       planText: syncedPlan,
+       projectRoot,

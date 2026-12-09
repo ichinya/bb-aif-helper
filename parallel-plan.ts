@@ -1,7 +1,7 @@
 // Parses `## Tasks` checklists from AI Factory plans and packs pending tasks
 // into parallel groups: explicit and phase-implied dependencies, file overlap
 // and solo tasks (commit/deploy markers, unclear file sets) decide the packing.
-import { markdownOutsideFences } from './handoff-commands.ts';
+import { markdownOutsideFences } from './markdown-fences.ts';
 
 export type PlanTaskKind = 'code' | 'commit' | 'deploy';
 
@@ -18,8 +18,9 @@ export type PlanTask = {
 
 const TASK_LINE = /^\s*- \[([ xX])\] Task (\d+):\s*(.*)$/;
 const COMMIT_MARKER = '<!-- aif:task-kind:commit -->';
-const DEPLOY_PREFIXES = ['выкатка', 'deploy', 'publish', 'release', 'push'];
-const FILES_END = /Depends on|Логи:|Logs:/;
+const DEPLOY_TITLE = /^(?:выкатка|deploy|publish|release|push)(?=$|[\s:—–-])/i;
+const NON_DEPLOY_RELEASE_TITLE = /^release\s+(?:notes?|changelog|history|summary|page|docs?)\b/i;
+const FILES_END = /Depends on|Логи:|Logs:/i;
 const FILE_RANGE = /(\d+)\s*[-–]\s*(\d+)/g;
 const FILE_SINGLE = /\d+/g;
 const FILE_TOKEN = /`([^`]+)`/g;
@@ -29,7 +30,7 @@ type DependsHint = { ids: number[]; ranges: [number, number][] } | 'none' | null
 
 function parseDependsOn(line: string): DependsHint {
   // The hint is the last occurrence: a task description may mention `Depends on` earlier.
-  const all = [...line.matchAll(/Depends on\s+([^.;`]*)/g)];
+  const all = [...line.matchAll(/\bDepends on\s+([^.;`)]*)/gi)];
   const m = all[all.length - 1];
   if (!m) return null;
   const cap = m[1].trim();
@@ -112,8 +113,9 @@ export function parsePlanTasksWithDetails(text: string): (PlanTask & { detail: s
       const m = TASK_LINE.exec(line);
       if (m) {
         const title = m[3];
+        const trimmedTitle = title.trim();
         const kind: PlanTaskKind = prev.trim() === COMMIT_MARKER ? 'commit'
-          : DEPLOY_PREFIXES.some(p => title.toLowerCase().startsWith(p)) ? 'deploy' : 'code';
+          : DEPLOY_TITLE.test(trimmedTitle) && !NON_DEPLOY_RELEASE_TITLE.test(trimmedTitle) ? 'deploy' : 'code';
         current = {
           id: Number(m[2]),
           done: m[1].toLowerCase() === 'x',
@@ -140,22 +142,11 @@ export function parsePlanTasksWithDetails(text: string): (PlanTask & { detail: s
   });
 }
 
-export function parsePlanTasks(text: string): PlanTask[] {
-  return parsePlanTasksWithDetails(text).map(({ detail, markdown, ...task }) => task);
-}
-
 export function filesOverlap(a: string[], b: string[]): boolean {
   return a.some(x => b.some(y => x === y || x.startsWith(y + '/') || y.startsWith(x + '/')));
 }
 
 export type ParallelGroups = { groups: number[][]; coordinatorOnly: number[] } | { error: string };
-
-export function parallelGroups(text: string, max: number): ParallelGroups {
-  if (text.includes('<!-- aif:plan-mode:ultra -->')) {
-    return { error: 'Ultra-планы не поддерживаются: выполняйте задачи последовательно.' };
-  }
-  return groupPlanTasks(parsePlanTasks(text),max);
-}
 
 export function groupPlanTasks(tasks: PlanTask[],max:number): ParallelGroups {
   if (!tasks.length) return { error: 'В плане нет задач.' };

@@ -59,7 +59,7 @@ export function basicActions(s: Snapshot): Action[] {
 export function basicPrompt(s: Snapshot, action: Action): string | null {
   if (!usesBasicWorkflow(s) || !action.id.startsWith('basic-')) return null;
   if (action.id === 'basic-install') {
-    const runtime = ['codex', 'codex-app', 'claude', 'cursor', 'opencode', 'gemini', 'devin', 'windsurf'].includes(s.runtime) ? s.runtime : null;
+    const runtime = ['codex', 'codex-app', 'claude', 'antigravity', 'cursor', 'opencode', 'gemini', 'devin', 'windsurf'].includes(s.runtime) ? s.runtime : null;
     return [
       `Пользователь выбрал установку AI Factory в текущем проекте. Контекст: ${JSON.stringify({ root: s.root, runtime: s.runtime, globalCli: s.versions.globalCli })}.`,
       'Сначала перечитай инструкции проекта, проверь текущую установку CLI, package manager и локальные изменения. Используй существующий CLI, если он уже доступен. Если CLI отсутствует, установи официальный ai-factory обычным менеджером установки; для npm — npm install -g ai-factory. Не заменяй linked/source установку и не создавай второй CLI.',
@@ -101,5 +101,67 @@ export function basicPrompt(s: Snapshot, action: Action): string | null {
     stage === 'plan' ? 'Заверши планирование штатным способом BB. Не добавляй карточки и другой текст после финального блока proposed_plan. Не начинай следующий шаг автоматически.'
       : stage === 'explore' ? 'После исследования обнови карточку через aif_chat_status с phase "explore" без target. Не начинай следующий шаг автоматически.'
       : `После шага обнови карточку через aif_chat_status с phase "${phase}" и точным target выбранного/созданного плана, если он есть. Не начинай следующий шаг автоматически. Объявленный этап и чекбоксы не являются PASS.`,
+  ].join('\n');
+}
+
+function aifInitAgentTarget(providerId?: string | null): string | null {
+  if (!providerId) return null;
+  const id = providerId.trim().toLowerCase();
+  if (id === 'claude' || id === 'claude-code' || id.startsWith('claude-')) return 'claude';
+  if (id === 'codex' || id === 'codex-app' || id.startsWith('codex-')) return 'codex';
+  if (id === 'acp-antigravity' || id === 'antigravity' || id === 'antigravity-pool' || id.startsWith('antigravity-')) return 'antigravity';
+  if (id === 'cursor' || id === 'opencode' || id === 'gemini' || id === 'devin' || id === 'windsurf') return id;
+  if (id.startsWith('acp-')) return 'universal';
+  return null;
+}
+
+/**
+ * BB users switch freely between Claude, Antigravity, and Codex in the same project.
+ * Install the shared `.agents/skills` + `.claude/skills` (symlinked) + subagents for both
+ * `claude` and `antigravity`, plus any additional active provider target.
+ */
+function aifInitMultiProviderCommand(providerId?: string | null): string | null {
+  const agent = aifInitAgentTarget(providerId);
+  if (!agent) return null;
+  const targets = ['claude', 'antigravity'];
+  if (agent !== 'claude' && agent !== 'antigravity' && agent !== 'universal') {
+    targets.push(agent);
+  }
+  return `ai-factory init --agents ${targets.join(',')} --skills all --symlinks`;
+}
+
+export function preThreadInstallPrompt(options: { providerId?: string | null; isEmpty?: boolean; hasGit?: boolean; hasGitHead?: boolean } = {}): string {
+  const initCmd = aifInitMultiProviderCommand(options.providerId);
+  return [
+    'Пользователь выбрал установку AI Factory в текущем проекте/разделе до начала работы.',
+    'Сначала перечитай инструкции проекта/рабочего пространства, проверь текущую установку CLI `ai-factory`, package manager и локальные изменения. Используй существующий CLI, если он уже доступен; если CLI отсутствует, установи официальный `ai-factory` обычным менеджером пакетов (для npm — `npm install -g ai-factory`). Не заменяй linked/source установку и не создавай второй CLI.',
+    ...(options.hasGit === false ? ['Если в этой папке ещё нет Git-репозитория и она предназначена для нового проекта/раздела, выполни `git init` и добавь минимальный `.gitignore`.'] : []),
+    initCmd
+      ? `Выполни в корне рабочей папки \`${initCmd}\` (общие skills в \`.agents/skills\` с симлинками в \`.claude/skills\` и субагентами для провайдеров BB). Сохрани существующие пользовательские файлы, не используй \`--force\` и не добавляй MCP/расширения без отдельного выбора.`
+      : 'Определи поддерживаемую AI Factory цель (`--agents ...`) для текущего провайдера; если соответствие неясно, уточни его у пользователя до `ai-factory init`. Не выбирай другой агент молча.',
+    'Проверь созданный `.ai-factory.json`, версию и фактическое наличие skills.',
+    options.isEmpty
+      ? 'Папка пока пустая — не выдумывай несуществующий код; сообщи, что AI Factory установлен, и предложи описать идею проекта для создания DESCRIPTION.md, ARCHITECTURE.md и первого плана.'
+      : 'Если в проекте уже есть код, сообщи о готовности запустить `/aif` (или `/aif-analyze`), чтобы сформировать DESCRIPTION.md и ARCHITECTURE.md.',
+    'Обнови карточку через `aif_chat_status` и на этом остановись.',
+  ].join('\n');
+}
+
+export function preThreadBootstrapPlanPrompt(options: { idea: string; providerId?: string | null; hasGit?: boolean; hasGitHead?: boolean }): string {
+  const initCmd = aifInitMultiProviderCommand(options.providerId);
+  const idea = options.idea.trim();
+  return [
+    'Пользователь начинает новый проект/раздел с нуля и выбрал инициализацию AI Factory с переходом к первому плану.',
+    'Выполни подготовку по шагам:',
+    options.hasGit === false
+      ? '1. Инициализируй Git-репозиторий (`git init`) и создай базовый `.gitignore` под выбранный стек.'
+      : '1. Проверь состояние Git в текущей папке (не трогай чужие файлы и незакоммиченные изменения).',
+    `2. Проверь наличие CLI \`ai-factory\` (если отсутствует — установи \`npm install -g ai-factory\`) и выполни ${initCmd ? `\`${initCmd}\`` : '`ai-factory init` для текущего провайдера'} без \`--force\`.`,
+    '3. На основе описания задачи ниже сформируй стартовые `.ai-factory/DESCRIPTION.md` и `.ai-factory/ARCHITECTURE.md` (если для выбора стека или ключевых решений не хватает данных — сначала задай 3–5 коротких уточняющих вопросов и дождись ответа до создания плана).',
+    options.hasGitHead === false
+      ? '4. После инициализации сделай базовый начальный коммит (`chore: init project and AI Factory`), чтобы работали ветки, worktree и Handoff.'
+      : '4. Сохрани существующую историю Git без автоматического коммита, если уже есть `HEAD`.',
+    '5. Составь первый план реализации (`/aif-plan`) по задаче пользователя и обнови карточку через `aif_chat_status`. Не начинай написание кода реализации до утверждения плана.',
+    ...(idea ? ['', 'Идея / задача пользователя:', idea] : []),
   ].join('\n');
 }
