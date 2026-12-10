@@ -5,8 +5,8 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, renameSync, rmSync, unlinkSync, chmodSync, statSync, readdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createWorktree, removeWorktree, worktreesRoot } from '../worktree.ts';
-import { bringBack } from '../parallel-git.ts';
+import { createWorktree, removeWorktree, worktreesRoot } from '../src/workspace/worktree.ts';
+import { bringBack } from '../src/workspace/parallel-git.ts';
 
 const sandbox = realpathSync(mkdtempSync(path.join(tmpdir(), 'aif-wt-')));
 // os.homedir() reads HOME on POSIX and USERPROFILE on Windows.
@@ -82,7 +82,7 @@ test('a copy survives a failing checkout hook cleanly, and is removed even after
   assert.equal(won.length, 1, JSON.stringify(results.map(r => r.status === "rejected" ? String(r.reason) : "ok")));
   assert.equal(existsSync(path.join(won[0].value.path, 'a.txt')), true);
   // A copy deleted without git, while its base folder was renamed, does not block the next launch with that name.
-  const { removePath } = await import('../worktree.ts');
+  const { removePath } = await import('../src/workspace/worktree.ts');
   await removePath(won[0].value.root);
   // Windows may finish a delete a while after rmSync returns, while a scanner or indexer still holds a handle.
   for (let i = 0; i < 300 && existsSync(won[0].value.root); i++) await new Promise(resolve => setTimeout(resolve, 100));
@@ -156,8 +156,8 @@ test('bring-back carries renames, deletions and awkward names, and refuses a fol
 });
 
 test('bring-back puts files back when writing fails, brings a worker\'s fix again, and a copy never refreshes the plugin blocks', async (t) => {
-  const { insideWorktrees } = await import('../worktree.ts');
-  const { readDelegation, writeDelegation, CONTEXT_PATH } = await import('../delegation.ts');
+  const { insideWorktrees } = await import('../src/workspace/worktree.ts');
+  const { readDelegation, writeDelegation, CONTEXT_PATH } = await import('../src/handoff/delegation.ts');
   const top = path.join(sandbox, 'resume repo');
   const sh = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { encoding: 'utf8' }).trim();
   mkdirSync(path.join(top, 'locked'), { recursive: true });
@@ -208,7 +208,7 @@ test('bring-back puts files back when writing fails, brings a worker\'s fix agai
 });
 
 test('a brief saved by Windows PowerShell 5.1 (UTF-16 with BOM) is read; other bytes are refused', async () => {
-  const { readBrief } = await import('../parallel-git.ts');
+  const { readBrief } = await import('../src/workspace/parallel-git.ts');
   const file = path.join(sandbox, 'brief ё.md');
   writeFileSync(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('Задача 2\r\n', 'utf16le')]));
   assert.equal((await readBrief({ path: file })).text, 'Задача 2\r\n');
@@ -234,7 +234,7 @@ test('bring-back ignores the project diff.context setting', async () => {
 });
 
 test('removePath deletes files and folders with Cyrillic and spaces in the path, and says when it cannot', async () => {
-  const { removePath } = await import('../worktree.ts');
+  const { removePath } = await import('../src/workspace/worktree.ts');
   const dir = path.join(sandbox, 'удаление ё', 'раздел');
   mkdirSync(path.join(dir, 'вложенная папка'), { recursive: true });
   writeFileSync(path.join(dir, 'файл.txt'), 'x');

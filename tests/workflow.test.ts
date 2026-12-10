@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { workflowActions, actionPrompt, contextSetupInDetails } from '../workflow.ts';
+import { workflowActions, actionPrompt, contextSetupInDetails } from '../src/workflow/workflow.ts';
 import { snapshot } from './fixtures.ts';
 
 test('invalid plan/config keeps the installation updater while blocking workflow and setup', () => {

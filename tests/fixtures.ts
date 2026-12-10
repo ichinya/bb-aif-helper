@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { snapshotSchema, type Snapshot } from '../model.ts';
+import { snapshotSchema, type Snapshot } from '../src/model.ts';
 export const skills = ['aif', 'aif-plan', 'aif-explore', 'aif-improve', 'aif-implement', 'aif-verify', 'aif-fix', 'aif-done', 'aif-rules-check', 'aif-security-checklist', 'aif-review', 'aif-qa', 'aif-qa-check', 'aif-quality-setup', 'aif-ci', 'aif-mode', 'aif-commit'];
 export function snapshot(patch: Partial<Snapshot> = {}): Snapshot {
   return snapshotSchema.parse({ schemaVersion: 'aif-chat/v1', collectedAt: '2026-11-02T00:00:00Z', fingerprint: 'a'.repeat(64), root: '/project', runtime: 'codex-app', configured: true,

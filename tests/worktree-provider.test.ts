@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from '../worktree-provider.ts';
+import { registerWorktreeProvider, WORKTREE_PROVIDER_ID } from '../src/workspace/worktree-provider.ts';
 
 const log = { info() {}, warn() {} };
 type Host = Parameters<typeof registerWorktreeProvider>[1];

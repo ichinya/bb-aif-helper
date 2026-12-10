@@ -6,13 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
-import plugin from '../server.ts';
+import plugin from '../src/server.ts';
 import {
   applyAifConfigYamlPatch,
   DEFAULT_AIF_PROJECT_CONFIG,
   parseAifProjectConfig,
-} from '../aif-config.ts';
-import { readAifProjectConfigHost, writeAifProjectConfigHost } from '../host-aif-config.ts';
+} from '../src/project/aif-config.ts';
+import { readAifProjectConfigHost, writeAifProjectConfigHost } from '../src/project/host-aif-config.ts';
 import { hwaHostContract } from '../lib/handoff-core/seam/host-contract.ts';
 import { hwaHandlers } from '../lib/handoff-core/seam/host-handlers.ts';
 import { clearProjectConfigCache } from '../lib/handoff-core/shared/projectConfig.ts';
@@ -21,14 +21,14 @@ import {
   DEFAULT_HANDOFF_SETTINGS,
   resolveRoleForStage,
   selectFixModel,
-} from '../handoff-settings.ts';
+} from '../src/handoff/handoff-settings.ts';
 import {
   cancelManualReviewAutoReworkTimer,
   claimManualReviewAutoRework,
   clearManualReviewAutoReworkSchedule,
   listDueManualReviewAutoReworks,
   syncManualReviewAutoReworkTimer,
-} from '../handoff-server-bridge.ts';
+} from '../src/handoff/handoff-server-bridge.ts';
 
 const SAMPLE_CONFIG_YAML = `# AI Factory Configuration
 # Top comment preserved!
@@ -110,6 +110,38 @@ test('parseAifProjectConfig and applyAifConfigYamlPatch preserve comments and un
   assert.equal(reparsed.config.git.skip_push_after_commit, true);
   assert.equal(reparsed.config.git.strict_base_update, true);
   assert.equal(reparsed.config.git.base_branch, 'main');
+});
+
+test('settings resolve valid YAML aliases and report invalid or excessive aliases', () => {
+  const valid = 'mode: &mode ultra\nworkflow:\n  plan_mode: *mode\n';
+  const parsed = parseAifProjectConfig(valid);
+  assert.equal(parsed.error, null);
+  assert.equal(parsed.config.workflow.plan_mode, 'ultra');
+  const patched = applyAifConfigYamlPatch(valid, { workflow: { fix_patch: false } });
+  assert.match(patched, /plan_mode: \*mode/);
+  assert.equal(parseAifProjectConfig(patched).config.workflow.plan_mode, 'ultra');
+
+  for (const invalid of ['workflow: *missing', `mode: &mode ultra\nrefs: [${Array(30).fill('*mode').join(', ')}]`]) {
+    const result = parseAifProjectConfig(invalid);
+    assert.match(result.error ?? '', /Некорректный YAML/);
+    assert.deepEqual(result.config, DEFAULT_AIF_PROJECT_CONFIG);
+    assert.throws(() => applyAifConfigYamlPatch(invalid, { git: { enabled: false } }));
+  }
+});
+
+test('host leaves config with a broken alias intact when settings are saved', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'aif-config-alias-'));
+  const configPath = path.join(tmp, '.ai-factory/config.yaml');
+  try {
+    mkdirSync(path.dirname(configPath));
+    const original = 'workflow: *missing\n';
+    writeFileSync(configPath, original);
+    assert.match((await readAifProjectConfigHost(tmp)).error ?? '', /Некорректный YAML/);
+    await assert.rejects(writeAifProjectConfigHost(tmp, { git: { enabled: false } }));
+    assert.equal(readFileSync(configPath, 'utf8'), original);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('readAifProjectConfigHost and writeAifProjectConfigHost detect git tracking vs gitignore and write atomically', async () => {

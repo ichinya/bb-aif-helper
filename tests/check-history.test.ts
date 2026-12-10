@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readChatChecks, attachChatChecks, type HistoryRow as ThreadEventRow } from '../check-history.ts';
+import { readChatChecks, attachChatChecks, type HistoryRow as ThreadEventRow } from '../src/checks/check-history.ts';
 import { snapshot } from './fixtures.ts';
 const target = '.ai-factory/plans/demo.md';
 const other = '.ai-factory/plans/other.md';
