@@ -531,25 +531,33 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
     return summary;
   };
 
+  const archiveFinishedOnce = (): Promise<ChildArchiverSummary> =>
+    enqueueSerialized(() =>
+      archiveFinishedHandoffChildren({
+        sqlite,
+        sdk,
+        getParentThreadId: (taskId) => threadBridge.getParentThreadId(taskId),
+        getTaskEnvironmentId: (taskId) => threadBridge.resolveTaskThreadContext(taskId)?.environmentId,
+        now: nowFn,
+      }),
+    );
+
   const runTickInternal = async (): Promise<ChildArchiverSummary> => {
     if (stopped) {
       return { checked: 0, archived: 0, alreadyArchived: 0, skipped: 0, pending: 0 };
     }
-    await reconcileInFlightCalls();
+    await enqueueSerialized(reconcileInFlightCalls);
     if (stopped) {
       return { checked: 0, archived: 0, alreadyArchived: 0, skipped: 0, pending: 0 };
     }
     await pollAndProcess();
-    return archiveFinishedHandoffChildren({
-      sqlite,
-      sdk,
-      getParentThreadId: (taskId) => threadBridge.getParentThreadId(taskId),
-      getTaskEnvironmentId: (taskId) => threadBridge.resolveTaskThreadContext(taskId)?.environmentId,
-      now: nowFn,
-    });
+    return archiveFinishedOnce();
   };
 
-  const pollOnce = (): Promise<ChildArchiverSummary> => enqueueSerialized(runTickInternal);
+  const pollOnce = (): Promise<ChildArchiverSummary> =>
+    getEnv().AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED
+      ? runTickInternal()
+      : enqueueSerialized(runTickInternal);
   const reconcileNow = (): Promise<ReconcileSummary> => enqueueSerialized(reconcileInFlightCalls);
 
   const wake = async (reason: string): Promise<void> => {
@@ -577,18 +585,25 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
   if (registerService) {
     registerService(HANDOFF_COORDINATOR_SERVICE_NAME, {
       async start(signal) {
+        const overlapping = getEnv().AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED;
         writeHandoffLog("info", LOG_PREFIX, "Starting handoff coordinator background service", {
           pollIntervalMs: env.POLL_INTERVAL_MS,
+          overlapping,
           coordinatorId: COORDINATOR_ID,
         });
-        await pollOnce();
+        if (overlapping) {
+          await reconcileNow();
+          void pollOnce().catch(() => {});
+        } else {
+          await pollOnce();
+        }
         if (!signal.aborted && !stopped) {
           scheduler = startPollScheduler(
             async () => {
               await pollOnce();
             },
             env.POLL_INTERVAL_MS,
-            { awaitCallback: true },
+            { awaitCallback: !overlapping },
           );
         }
         await new Promise<void>((resolve) => {
@@ -602,8 +617,10 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
       },
     });
   } else if (deps.autoStart !== false) {
+    const overlapping = getEnv().AIF_AGENT_OVERLAPPING_POLL_CYCLES_ENABLED;
     writeHandoffLog("info", LOG_PREFIX, "Starting handoff coordinator poll scheduler", {
       pollIntervalMs: env.POLL_INTERVAL_MS,
+      overlapping,
       coordinatorId: COORDINATOR_ID,
     });
     scheduler = startPollScheduler(
@@ -611,7 +628,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
         await pollOnce();
       },
       env.POLL_INTERVAL_MS,
-      { awaitCallback: true },
+      { awaitCallback: !overlapping },
     );
   }
 

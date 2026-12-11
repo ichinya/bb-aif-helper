@@ -2105,6 +2105,102 @@ test("Block 6: child-archiver skips active, waiting-for-host, and mismatched-env
   assert.deepEqual(archiveCalls, ["thr_arch_leaf"]);
 });
 
+test("Block 6b: managed-worktree skips are persisted so subsequent sweeps do not loop", async (t) => {
+  const { sqlite } = setupTestEnv(t);
+
+  createRuntimeCall(sqlite, {
+    callId: "call_wt_1",
+    taskId: "task_wt",
+    stageAttemptId: "sa_wt_1",
+    workflowKind: "plan",
+    logicalSlot: "planner",
+    iteration: 1,
+    bbThreadId: "thr_wt_1",
+    environmentId: "env_wt_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "m_wt_1",
+    state: "completed",
+  });
+  createRuntimeCall(sqlite, {
+    callId: "call_wt_2",
+    taskId: "task_wt",
+    stageAttemptId: "sa_wt_2",
+    workflowKind: "implement",
+    logicalSlot: "coder",
+    iteration: 1,
+    bbThreadId: "thr_wt_2",
+    environmentId: "env_wt_1",
+    providerId: "codex",
+    model: "gpt-5.4",
+    marker: "m_wt_2",
+    state: "completed",
+  });
+
+  let threadGetCalls = 0;
+  let envGetCalls = 0;
+  const archiveCalls: string[] = [];
+
+  const sdk: ChildArchiverSdk = {
+    threads: {
+      get: async ({ threadId }) => {
+        threadGetCalls += 1;
+        return makeThreadResponse({
+          id: threadId,
+          projectId: "bb_proj_1",
+          parentThreadId: "thr_parent_wt",
+          environmentId: "env_wt_1",
+          status: "idle",
+          runtime: { displayStatus: "idle" },
+        });
+      },
+      archive: async ({ threadId }) => {
+        archiveCalls.push(threadId);
+        return { archivedCount: 1, threadIds: [threadId] } as never;
+      },
+      queuedMessages: { list: async () => [] },
+      interactions: { list: async () => [] },
+    },
+    environments: {
+      get: async () => {
+        envGetCalls += 1;
+        return { workspaceProvisionType: "managed-worktree" } as never;
+      },
+    },
+  };
+
+  const first = await archiveFinishedHandoffChildren({
+    sqlite,
+    sdk,
+    getParentThreadId: () => "thr_parent_wt",
+    getTaskEnvironmentId: () => "env_wt_1",
+  });
+
+  assert.equal(first.checked, 2);
+  assert.equal(first.archived, 0);
+  assert.equal(first.skipped, 2);
+  assert.deepEqual(archiveCalls, []);
+  assert.equal(threadGetCalls, 2);
+  assert.equal(envGetCalls, 1);
+
+  assert.equal(getRuntimeCallById(sqlite, "call_wt_1")?.archivedAt, null);
+  assert.ok(getRuntimeCallById(sqlite, "call_wt_1")?.archiveSkippedAt !== null);
+  assert.equal(getRuntimeCallById(sqlite, "call_wt_2")?.archivedAt, null);
+  assert.ok(getRuntimeCallById(sqlite, "call_wt_2")?.archiveSkippedAt !== null);
+
+  const second = await archiveFinishedHandoffChildren({
+    sqlite,
+    sdk,
+    getParentThreadId: () => "thr_parent_wt",
+    getTaskEnvironmentId: () => "env_wt_1",
+  });
+
+  assert.equal(second.checked, 0);
+  assert.equal(second.skipped, 0);
+  assert.equal(threadGetCalls, 2);
+  assert.equal(envGetCalls, 1);
+});
+
 // ===========================================================================
 // BLOCK 7: Error mapping (RuntimeExecutionError categories + metadata)
 // ===========================================================================
