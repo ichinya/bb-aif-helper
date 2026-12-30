@@ -7121,8 +7121,9 @@ test("reconcileNow fences task barrier against newer stageAttemptId across delay
   assert.equal(getRuntimeCallById(sqlite, "call_attempt_A")?.state, "completed");
 });
 
-test("reconcileNow fences pre-stop inactivity timeout against concurrent completion, attempt switch, local live stage, and cursor/activity updates", async (t) => {
+test("reconcileNow preserves concurrent updates during the initial event read and pre-stop timeout check", async (t) => {
   type RaceMode =
+    | "command_during_first_read"
     | "completed"
     | "attempt_switch"
     | "local_abort_controller"
@@ -7131,6 +7132,7 @@ test("reconcileNow fences pre-stop inactivity timeout against concurrent complet
     | "control_stalled";
 
   const modes: RaceMode[] = [
+    "command_during_first_read",
     "completed",
     "attempt_switch",
     "local_abort_controller",
@@ -7227,6 +7229,20 @@ test("reconcileNow fences pre-stop inactivity timeout against concurrent complet
         events: {
           list: async () => {
             eventsListCalls += 1;
+            if (eventsListCalls === 1 && mode === "command_during_first_read") {
+              // The live observer persisted a command after this empty page was fetched.
+              updateRuntimeCall(sqlite, call.callId, {
+                cursorSeq: 4,
+                lastActivityAt: nowIso,
+                activeItemsJson: JSON.stringify({
+                  "turn:cmd": {
+                    itemId: "cmd", turnId: "turn", type: "commandExecution",
+                    label: "npm test", startedAtMs: nowMs,
+                  },
+                }),
+                now: nowIso,
+              });
+            }
             if (eventsListCalls === 2) {
               if (mode === "completed") {
                 updateRuntimeCall(sqlite, call.callId, {
@@ -7265,17 +7281,38 @@ test("reconcileNow fences pre-stop inactivity timeout against concurrent complet
       },
     };
 
-    const engine = startHandoffCore({
+    const startEngine = (clockMs: number) => startHandoffCore({
       sqlite,
       sdk,
       autoStart: false,
       pollIntervalMs: 60_000,
       upstreamSha: UPSTREAM_SHA,
-      now: () => nowMs,
+      now: () => clockMs,
     });
+    const engine = startEngine(nowMs);
     t.after(async () => {
       await engine.stop();
     });
+
+    if (mode === "command_during_first_read") {
+      setActiveStageAbortController(taskId, new AbortController());
+      await engine.reconcileNow();
+      await engine.stop();
+      setActiveStageAbortController(taskId, null);
+
+      // The command is past the 20m inactivity timeout but inside its 60m silence window.
+      const restarted = startEngine(nowMs + 30 * 60_000);
+      t.after(() => restarted.stop());
+      const afterRestart = await restarted.reconcileNow();
+      const saved = getRuntimeCallById(sqlite, call.callId)!;
+      assert.equal(stopCalls, 0, "restart must preserve the active command's silence window");
+      assert.equal(afterRestart.heldBarriers, 1);
+      assert.equal(saved.state, "running");
+      assert.equal(saved.cursorSeq, 4);
+      assert.equal(saved.lastActivityAt, nowIso);
+      assert.equal(JSON.parse(saved.activeItemsJson ?? "{}")["turn:cmd"]?.itemId, "cmd");
+      continue;
+    }
 
     const summary = await engine.reconcileNow();
     assert.equal(eventsListCalls, 2, `${mode}: expected both initial and pre-stop events.list calls`);

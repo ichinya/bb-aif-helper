@@ -32,6 +32,7 @@ import {
   serializeActiveItems,
   updateRuntimeCall,
   type BbFailure,
+  type RuntimeCallRecord,
 } from "./call-journal.js";
 import {
   archiveFinishedHandoffChildren,
@@ -117,6 +118,12 @@ export interface HandoffCoreHandle {
   pollOnce(): Promise<ChildArchiverSummary>;
   threadBridge: HandoffThreadBridge;
   sqlite: Database.Database;
+}
+
+function callActivityChanged(previous: RuntimeCallRecord, current: RuntimeCallRecord): boolean {
+  return previous.cursorSeq !== current.cursorSeq ||
+    previous.lastActivityAt !== current.lastActivityAt ||
+    previous.activeItemsJson !== current.activeItemsJson;
 }
 
 function hasLiveOwnedQueuedRow(
@@ -723,7 +730,9 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           call.taskId,
           call.stageAttemptId,
         );
-        if (!freshAfterEvents) {
+        // A live observer can advance the journal while events.list is pending.
+        // Never pair its newer cursor with active items from our older snapshot.
+        if (!freshAfterEvents || callActivityChanged(call, freshAfterEvents)) {
           continue;
         }
         call = freshAfterEvents;
@@ -883,7 +892,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
           call.taskId,
           call.stageAttemptId,
         );
-        if (!freshAfterGet) {
+        if (!freshAfterGet || callActivityChanged(call, freshAfterGet)) {
           continue;
         }
         call = freshAfterGet;
@@ -1120,8 +1129,7 @@ export function startHandoffCore(deps: HandoffCoreDeps): HandoffCoreHandle {
                 !freshBeforeStop ||
                 freshBeforeStop.stopRequested ||
                 isLocalLiveStageActive(call.taskId) ||
-                freshBeforeStop.cursorSeq !== call.cursorSeq ||
-                freshBeforeStop.lastActivityAt !== call.lastActivityAt
+                callActivityChanged(call, freshBeforeStop)
               ) {
                 continue;
               }
